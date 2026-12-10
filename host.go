@@ -51,6 +51,8 @@ func (a *App) hostChip(c *ui.Context, k *colors) {
 }
 
 func (a *App) hostPanel(c *ui.Context, k *colors, name, glyph string) {
+	// The server's uptime moves with the clock while the panel shows it.
+	c.After(time.Second)
 	h := a.hello.Host
 	ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
 		ui.Box(c).Size(38, 38).Radius(10).Background(k.hover).Center().Children(func() {

@@ -97,6 +97,9 @@ type App struct {
 	renameFocus  bool
 	saveDue      bool
 	lastSave     time.Time
+
+	// wake asks poll to look at the sessions again, as when one prints.
+	wake         chan struct{}
 	quitting     bool
 	focusedWin   bool
 	lastSnapshot string
@@ -201,7 +204,10 @@ func (a *App) attach(p *Pane, cols, rows int) {
 		return
 	}
 	p.stream = a.client.Stream(p.SID, cols, rows)
-	p.stream.OnData = func(int) { p.lastData.Store(time.Now().UnixNano()) }
+	p.stream.OnData = func(int) {
+		p.lastData.Store(time.Now().UnixNano())
+		a.notify()
+	}
 	// The terminal's callbacks change the state on the main thread, in
 	// the window that made the pane, as long as it is open.
 	win := a.win
@@ -213,7 +219,7 @@ func (a *App) attach(p *Pane, cols, rows int) {
 		}
 	}
 	term, err := terminal.New(terminal.Options{
-		Conn:        p.stream,
+		Conn:        wakeConn{p.stream, a.notify},
 		Font:        termFont,
 		Theme:       lightTerm,
 		DarkTheme:   darkTerm,
@@ -247,6 +253,7 @@ func (a *App) attach(p *Pane, cols, rows int) {
 	// attaching changes nothing in the session.
 	term.Resize(cols, rows)
 	p.term = term
+	a.notify()
 }
 
 // nopConn is the Conn of a terminal that only shows what the app feeds it.
@@ -255,6 +262,19 @@ type nopConn struct{}
 func (nopConn) Read([]byte) (int, error)    { select {} }
 func (nopConn) Write(p []byte) (int, error) { return len(p), nil }
 func (nopConn) Close() error                { return nil }
+
+// wakeConn tells the app when the terminal writes to its session, as
+// typing may start a program that prints nothing.
+type wakeConn struct {
+	*rex.Stream
+	notify func()
+}
+
+func (c wakeConn) Write(p []byte) (int, error) {
+	n, err := c.Stream.Write(p)
+	c.notify()
+	return n, err
+}
 
 func (a *App) ring(p *Pane) {
 	if t := a.tab(); t == nil || t.Focus != p || p.Tab != t || !a.focusedWin {
@@ -693,7 +713,19 @@ func (a *App) snapshot() savedLayout {
 }
 
 // changed notes that the layout changed, to save it soon.
-func (a *App) changed() { a.saveDue = true }
+func (a *App) changed() {
+	a.saveDue = true
+	// The window saves the layout while building a frame; now that frames
+	// come only with changes, save once the change settles even if nothing
+	// draws again.
+	time.AfterFunc(time.Second, func() {
+		mygo.RunOnMain(func() {
+			if a.saveDue && time.Since(a.lastSave) > time.Second {
+				a.save()
+			}
+		})
+	})
+}
 
 // save sends the layout to the server, which keeps it on disk.
 func (a *App) save() {
@@ -803,11 +835,30 @@ func sortedInfos(m map[string]rex.SessionInfo) []rex.SessionInfo {
 	return out
 }
 
-// poll asks the server what runs in each session, every half second,
-// until the window closes.
+// notify tells poll that what it asks of the sessions may have changed, as
+// when one prints.
+func (a *App) notify() {
+	select {
+	case a.wake <- struct{}{}:
+	default:
+	}
+}
+
+// poll asks the server what runs in each session when something may have
+// changed: when a session prints or is typed into, every half second while
+// a program runs, or after a long while at a prompt, until the window
+// closes. A shell at its prompt costs no requests and no process
+// inspections.
 func (a *App) poll(win *mygo.Window, client *rex.Client) {
-	tick := time.NewTicker(500 * time.Millisecond)
-	defer tick.Stop()
+	const (
+		settle   = 150 * time.Millisecond // after output, before asking
+		least    = 400 * time.Millisecond // between two asks
+		active   = 500 * time.Millisecond // while a program runs
+		fallback = 10 * time.Second       // at the prompt
+	)
+	timer := time.NewTimer(0) // ask at once, for the sessions restored
+	defer timer.Stop()
+	var last time.Time
 	for {
 		select {
 		case <-client.Closed():
@@ -817,26 +868,70 @@ func (a *App) poll(win *mygo.Window, client *rex.Client) {
 				}
 			})
 			return
-		case <-tick.C:
+		case <-timer.C:
+		case <-a.wake:
+			// Let a burst of output come together, and ask no sooner than
+			// least after the last ask.
+			wait := settle
+			if d := least - time.Since(last); d > wait {
+				wait = d
+			}
+			t := time.NewTimer(wait)
+			select {
+			case <-t.C:
+			case <-client.Closed():
+				t.Stop()
+				continue
+			}
+			// The wakes that came while waiting ask for nothing more.
+			select {
+			case <-a.wake:
+			default:
+			}
 		}
 		infos, err := client.List()
 		if err != nil {
+			// Ask again soon: the server may be busy, not gone.
+			timer.Reset(time.Second)
 			continue
 		}
 		byID := make(map[string]rex.SessionInfo, len(infos))
 		for _, in := range infos {
 			byID[in.ID] = in
 		}
-		win.Update(func() {
-			if a.win == win {
-				a.apply(byID)
+		// The window redraws only when the server said something new.
+		// While a program runs, its foreground can change without any I/O,
+		// as when a wrapper execs the real program: keep asking as the old
+		// timer did. At a prompt only input can change it, and input wakes
+		// poll, so it may rest until the fallback.
+		running := false
+		mygo.RunOnMain(func() {
+			if a.win != win {
+				return
+			}
+			if a.apply(byID) {
+				win.Invalidate()
+			}
+			for _, t := range a.tabs {
+				for _, p := range t.panes() {
+					if !p.info.Idle && p.info.Program != "" {
+						running = true
+					}
+				}
 			}
 		})
+		last = time.Now()
+		if running {
+			timer.Reset(active)
+		} else {
+			timer.Reset(fallback)
+		}
 	}
 }
 
-// apply takes what the server said of the sessions.
-func (a *App) apply(byID map[string]rex.SessionInfo) {
+// apply takes what the server said of the sessions, and reports whether
+// anything the window shows changed.
+func (a *App) apply(byID map[string]rex.SessionInfo) (draw bool) {
 	for ti, t := range a.tabs {
 		for _, p := range t.panes() {
 			in, ok := byID[p.SID]
@@ -845,12 +940,15 @@ func (a *App) apply(byID map[string]rex.SessionInfo) {
 			}
 			was := p.info
 			p.info = in
+			if !sameSessionInfo(was, in) {
+				draw = true
+			}
 			// A program that ran a while and finished out of sight
 			// asks for attention.
 			if !was.Idle && was.Program != "" && in.Idle && was.Program != in.Program {
 				seen := ti == a.active && t.Focus == p && a.focusedWin
-				if !seen {
-					p.attention = true
+				if !seen && !p.attention {
+					p.attention, draw = true, true
 				}
 				if !a.focusedWin && time.Since(was.LastInput) > 8*time.Second {
 					prog := programOf(was.Program)
@@ -869,6 +967,19 @@ func (a *App) apply(byID map[string]rex.SessionInfo) {
 	if a.saveDue && time.Since(a.lastSave) > time.Second {
 		a.save()
 	}
+	return draw
+}
+
+// sameSessionInfo reports whether two descriptions of a session differ, in
+// anything the window may show.
+func sameSessionInfo(x, y rex.SessionInfo) bool {
+	return x.ID == y.ID && x.PID == y.PID && x.Shell == y.Shell &&
+		x.Created.Equal(y.Created) && x.Program == y.Program &&
+		slices.Equal(x.Args, y.Args) && x.Idle == y.Idle && x.Dir == y.Dir &&
+		x.Title == y.Title && x.LastOutput.Equal(y.LastOutput) &&
+		x.LastInput.Equal(y.LastInput) && x.Output == y.Output &&
+		x.Bells == y.Bells && x.Exited == y.Exited && x.ExitCode == y.ExitCode &&
+		x.Attached == y.Attached && x.Cols == y.Cols && x.Rows == y.Rows
 }
 
 // laterService queues a menu action without keeping a build context.

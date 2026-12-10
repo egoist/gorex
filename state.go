@@ -827,16 +827,21 @@ func (a *App) poll(win *mygo.Window, client *rex.Client) {
 		for _, in := range infos {
 			byID[in.ID] = in
 		}
-		win.Update(func() {
-			if a.win == win {
-				a.apply(byID)
+		// The window redraws only when the server said something new: an
+		// idle shell changes nothing, and a frame every half second just to
+		// look at the same sessions costs CPU for nothing. The host panel
+		// shows how long the server has run, which moves with the clock.
+		mygo.RunOnMain(func() {
+			if a.win == win && (a.apply(byID) || a.hostOpen) {
+				win.Invalidate()
 			}
 		})
 	}
 }
 
-// apply takes what the server said of the sessions.
-func (a *App) apply(byID map[string]rex.SessionInfo) {
+// apply takes what the server said of the sessions, and reports whether
+// anything the window shows changed.
+func (a *App) apply(byID map[string]rex.SessionInfo) (draw bool) {
 	for ti, t := range a.tabs {
 		for _, p := range t.panes() {
 			in, ok := byID[p.SID]
@@ -845,12 +850,15 @@ func (a *App) apply(byID map[string]rex.SessionInfo) {
 			}
 			was := p.info
 			p.info = in
+			if !sameSessionInfo(was, in) {
+				draw = true
+			}
 			// A program that ran a while and finished out of sight
 			// asks for attention.
 			if !was.Idle && was.Program != "" && in.Idle && was.Program != in.Program {
 				seen := ti == a.active && t.Focus == p && a.focusedWin
-				if !seen {
-					p.attention = true
+				if !seen && !p.attention {
+					p.attention, draw = true, true
 				}
 				if !a.focusedWin && time.Since(was.LastInput) > 8*time.Second {
 					prog := programOf(was.Program)
@@ -869,6 +877,19 @@ func (a *App) apply(byID map[string]rex.SessionInfo) {
 	if a.saveDue && time.Since(a.lastSave) > time.Second {
 		a.save()
 	}
+	return draw
+}
+
+// sameSessionInfo reports whether two descriptions of a session differ, in
+// anything the window may show.
+func sameSessionInfo(x, y rex.SessionInfo) bool {
+	return x.ID == y.ID && x.PID == y.PID && x.Shell == y.Shell &&
+		x.Created.Equal(y.Created) && x.Program == y.Program &&
+		slices.Equal(x.Args, y.Args) && x.Idle == y.Idle && x.Dir == y.Dir &&
+		x.Title == y.Title && x.LastOutput.Equal(y.LastOutput) &&
+		x.LastInput.Equal(y.LastInput) && x.Output == y.Output &&
+		x.Bells == y.Bells && x.Exited == y.Exited && x.ExitCode == y.ExitCode &&
+		x.Attached == y.Attached && x.Cols == y.Cols && x.Rows == y.Rows
 }
 
 // laterService queues a menu action without keeping a build context.

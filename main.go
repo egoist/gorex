@@ -63,6 +63,7 @@ func main() {
 
 // open opens the window, with the tabs the server kept.
 func (a *App) open() {
+	a.wake = make(chan struct{}, 1)
 	client, err := rex.Connect()
 	if err != nil {
 		log.Print(err)
